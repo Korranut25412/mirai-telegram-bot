@@ -21,6 +21,7 @@ from pathlib import Path
 
 from common import (BASE_DIR, Telegram, TelegramError, allowed_chat_ids, env, load_env,
                     save_report, setup_console)
+import mail_digest
 
 STATE_FILE = BASE_DIR / "state.json"
 INBOX = BASE_DIR / "inbox"
@@ -257,10 +258,15 @@ class Bot:
             stop = threading.Event()
             threading.Thread(target=self.typing, args=(chat_id, stop), daemon=True).start()
             try:
-                text, _, ok = run_claude(read_prompt_file("daily_prompt.md"))  # ไม่ปนกับแชทปกติ
+                prompt = read_prompt_file("daily_prompt.md")
+                mails = mail_digest.fetch()
+                if mails:
+                    prompt += "\n\n" + read_prompt_file("mail_prompt.md").replace("{mails}", mails)
+                text, _, ok = run_claude(prompt)  # ไม่ปนกับแชทปกติ
             finally:
                 stop.set()
             if ok:
+                mail_digest.commit_seen()
                 log_vocab(text)
                 path = save_report(text, "daily")
                 log.info("บันทึกสรุปเช้า %s", path.name)
