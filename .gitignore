@@ -19,3 +19,6 @@ CLAUDE.md
 # mail digest: seen-message state and personal prompt (scam names, accounts)
 mail_seen.json
 mail_prompt.md
+
+# ยอดเงินได้/การยื่นภาษีส่วนตัว (repo นี้ public)
+tax_known.json

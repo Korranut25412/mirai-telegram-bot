@@ -22,6 +22,7 @@ from pathlib import Path
 from common import (BASE_DIR, Telegram, TelegramError, allowed_chat_ids, env, load_env,
                     save_report, setup_console)
 import mail_digest
+import tax_reminder
 
 STATE_FILE = BASE_DIR / "state.json"
 INBOX = BASE_DIR / "inbox"
@@ -35,6 +36,7 @@ HELP = """👓 มิไร · คำสั่ง
 /files - ดูรายงานที่เก็บไว้
 /get <ชื่อไฟล์> - ส่งรายงานเป็นไฟล์
 /status - สถานะบอท
+/tax - ตัวเลขยื่นภาษีรอบที่ใกล้สุด (/tax ยื่นแล้ว = หยุดเตือนรอบนี้)
 /id - ดู chat id
 ส่งไฟล์/รูปมาได้ (ใส่คำสั่งใน caption)"""
 
@@ -299,6 +301,59 @@ class Bot:
                 self.daily(self.allowed[0])
             time.sleep(20)
 
+    def tax_scheduler(self):
+        """เตือนยื่นภาษี (ภ.ง.ด.90 ต้นปี / ภ.ง.ด.94 ครึ่งปีหลัง) ตามวันใน tax_reminder.FORMS
+
+        เช็กทุก 10 นาที ส่งเฉพาะ 09:00–21:00 ไม่ให้ทักกลางดึก
+        คอมปิดวันเตือนก็ไม่พลาด: ส่งได้จนถึงเส้นตาย (ดู tax_reminder.due)
+        แยกจากคิว Claude เพราะไม่ต้องเรียก Claude แค่อ่านฐานข้อมูลแล้วส่ง
+        """
+        if not self.allowed:
+            return
+        while True:
+            now = dt.datetime.now()
+            if 9 <= now.hour < 21:
+                try:
+                    self.send_tax_due(now.date())
+                except Exception:  # เน็ตหลุด/ฐานข้อมูลล่ม ลองใหม่รอบหน้า ไม่บันทึกว่าส่งแล้ว
+                    log.exception("เตือนภาษีพัง")
+            time.sleep(600)
+
+    def send_tax_due(self, today: dt.date):
+        sent = set(self.state.get("tax_sent", []))
+        done = set(self.state.get("tax_done", []))
+        for fl, rkey in tax_reminder.due(today, sent, tax_reminder.done_keys(done)):
+            text, keep = tax_reminder.render(fl, today)
+            self.tg.send_long(self.allowed[0], text, self.max_parts, file_name="tax")
+            log.info("ส่งเตือนภาษี %s", rkey)
+            sent.add(rkey)
+            self.state.set("tax_sent", sorted(sent))
+            if not keep:  # ไม่ถึงเกณฑ์ 60,000 → ไม่ต้องยื่น ไม่ต้องทักซ้ำรอบนี้
+                done.add(fl.key)
+                self.state.set("tax_done", sorted(done))
+
+    def tax_command(self, chat_id: int, arg: str):
+        def job():
+            today = dt.date.today()
+            fl = tax_reminder.current_filing(today)
+            if arg.startswith("ยื่นแล้ว") or arg.lower() == "done":
+                done = set(self.state.get("tax_done", []))
+                done.add(fl.key)
+                self.state.set("tax_done", sorted(done))
+                self.tg.send_text(chat_id, f"✅ จดแล้วว่ายื่น {fl.form.name} ปีภาษี {fl.tax_year + 543} แล้ว จะไม่เตือนรอบนี้อีก")
+                return
+            text, _ = tax_reminder.render(fl, today, set(self.state.get("tax_done", [])))
+            self.tg.send_long(chat_id, text, self.max_parts, file_name="tax")
+        # ไม่เข้าคิว Claude (ไม่ต้องรอข่าวเช้า) แต่แยกเธรดเพราะต่อ Supabase อาจช้า
+        threading.Thread(target=self._safe, args=(chat_id, job), daemon=True).start()
+
+    def _safe(self, chat_id: int, job):
+        try:
+            job()
+        except Exception as e:
+            log.exception("คำสั่งพัง")
+            self.tg.send_text(chat_id, f"❌ พัง: {type(e).__name__}: {str(e)[:300]}")
+
     # ----- รับข้อความ
     def handle(self, msg: dict):
         chat_id = msg["chat"]["id"]
@@ -328,6 +383,8 @@ class Bot:
             up = dt.timedelta(seconds=int(time.time() - self.started))
             self.tg.send_text(chat_id, f"ทำงานมา {up}\nกำลังทำงาน: {'ใช่' if self.busy else 'ว่าง'} · คิว {self.jobs.qsize()}\n"
                                        f"สรุปเช้า: {env('DAILY_TIME', '07:00') or 'ปิด'} · ส่งล่าสุด {self.state.get('last_daily', '-')}")
+        elif cmd == "/tax":
+            self.tax_command(chat_id, arg)
         elif cmd == "/vocab":
             f = workdir() / "vocab.md"
             words = [l for l in f.read_text(encoding="utf-8").splitlines() if l.startswith("📘")] if f.exists() else []
@@ -362,7 +419,7 @@ class Bot:
             self.tg.call("setMyCommands", commands=[
                 {"command": c, "description": d} for c, d in
                 [("new", "เริ่มบทสนทนาใหม่"), ("daily", "สรุปข่าวเช้าเดี๋ยวนี้"), ("vocab", "ศัพท์ล่าสุด"), ("files", "รายงานที่เก็บไว้"),
-                 ("get", "ส่งรายงานเป็นไฟล์"), ("status", "สถานะบอท"), ("help", "วิธีใช้")]])
+                 ("get", "ส่งรายงานเป็นไฟล์"), ("status", "สถานะบอท"), ("tax", "ตัวเลขยื่นภาษี"), ("help", "วิธีใช้")]])
         except TelegramError:
             pass
         try:
@@ -371,6 +428,7 @@ class Bot:
             log.warning("%s", e)
         threading.Thread(target=self.worker, daemon=True).start()
         threading.Thread(target=self.scheduler, daemon=True).start()
+        threading.Thread(target=self.tax_scheduler, daemon=True).start()
 
         offset = self.state.get("offset")
         while True:
