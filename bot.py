@@ -23,6 +23,7 @@ from common import (BASE_DIR, Telegram, TelegramError, allowed_chat_ids, env, lo
                     save_report, setup_console)
 import mail_digest
 import tax_reminder
+import watchdog
 
 STATE_FILE = BASE_DIR / "state.json"
 INBOX = BASE_DIR / "inbox"
@@ -319,6 +320,26 @@ class Bot:
                     log.exception("เตือนภาษีพัง")
             time.sleep(600)
 
+    def watch_scheduler(self):
+        """เฝ้าบอทจดขาย (WATCH_URL) ล่มหรือกลับมาให้ทักเข้าแชทนี้ ดู watchdog.py"""
+        url = env("WATCH_URL")
+        if not url or not self.allowed:
+            return
+        while True:
+            wait = watchdog.INTERVAL
+            try:
+                ok, reason = watchdog.check(url)
+                state, msg = watchdog.step(self.state.get("watch", {}), ok, reason, time.time())
+                if msg:  # ส่งพัง (เน็ตเราหลุดเอง) = ไม่บันทึกสถานะ รอบหน้าลองใหม่
+                    self.tg.send_text(self.allowed[0], msg)
+                    log.info("เฝ้าเว็บ: ส่งแจ้งเตือน (%s)", reason)
+                self.state.set("watch", state)
+                if state.get("fails") == 1:
+                    wait = watchdog.RETRY
+            except Exception:
+                log.exception("เฝ้าเว็บพัง")
+            time.sleep(wait)
+
     def send_tax_due(self, today: dt.date):
         sent = set(self.state.get("tax_sent", []))
         done = set(self.state.get("tax_done", []))
@@ -429,6 +450,7 @@ class Bot:
         threading.Thread(target=self.worker, daemon=True).start()
         threading.Thread(target=self.scheduler, daemon=True).start()
         threading.Thread(target=self.tax_scheduler, daemon=True).start()
+        threading.Thread(target=self.watch_scheduler, daemon=True).start()
 
         offset = self.state.get("offset")
         while True:
