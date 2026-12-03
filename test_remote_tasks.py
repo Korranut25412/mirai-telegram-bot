@@ -39,6 +39,20 @@ check("ข้อความไปทาง stdin", seen["input"] == "โพส�
 check("ข้อความไม่อยู่ในอาร์กิวเมนต์", "โพสเลย" not in seen["cmd"])
 check("โหมด dontAsk", seen["cmd"][seen["cmd"].index("--permission-mode") + 1] == "dontAsk")
 
+# 3b) Haiku พัง → ส่งต่อ Sonnet + advisor · Haiku จบปกติ (เช่น TOO_SOON) → ไม่ส่งต่อ
+calls = []
+outs = ['{"result":"งง","subtype":"error_max_turns","is_error":true}', '{"result":"✅ 6/6","subtype":"success"}']
+subprocess.run = lambda cmd, **kw: (calls.append(cmd), subprocess.CompletedProcess(cmd, 0, outs[len(calls) - 1], ""))[1]
+res, ok = rt.run_job("post", "โพสเลย", "claude")
+model = lambda c: c[c.index("--model") + 1]
+check("พังแล้วส่งต่อ", ok and len(calls) == 2 and model(calls[0]) == "haiku" and model(calls[1]) == "sonnet")
+check("รอบส่งต่อเรียก advisor ได้", "advisor" in calls[1] and "advisor" not in calls[0])
+calls.clear()
+outs = ['{"result":"TOO_SOON ทุกกลุ่มเพิ่งลง","subtype":"success"}']
+res, ok = rt.run_job("post", "โพสเลย", "claude")
+check("จบปกติไม่ส่งต่อ (ห้ามลงซ้ำ)", len(calls) == 1)
+subprocess.run = real_run
+
 # 4) ล็อกกันรันซ้อน
 check("ล็อกครั้งแรกได้", rt.try_lock())
 check("ล็อกซ้อนไม่ได้", not rt.try_lock())

@@ -120,12 +120,30 @@ def run_job(kind: str, user_text: str, claude_exe: str) -> tuple[str, bool]:
     wd = posting_dir()
     if not wd:
         return "❌ ยังไม่ได้ตั้ง POSTING_DIR ใน .env (หรือโฟลเดอร์ไม่มีแล้ว)", False
+    # งานประจำทำตาม runbook → Haiku พอ (ถูก ประหยัดโควตา) · พังกลางทางค่อยส่งต่อให้ Sonnet
+    # ที่เรียก advisor (Opus) ได้ แก้ต่อเอง ไม่โยนกลับให้พี่ (3 ธ.ค. พี่สั่ง)
+    first = env("REMOTE_MODEL") or "haiku"
+    text, ok, retry = _run_once(kind, user_text, claude_exe, wd, first)
+    fallback = env("REMOTE_FALLBACK_MODEL", "sonnet")
+    if ok or not retry or not fallback or fallback == first:
+        return text, ok
+    log.info("remote job %s: %s ไม่ผ่าน ส่งต่อ %s", kind, first, fallback)
+    note = (f"\n[รอบก่อน {first} ทำไม่จบ ผลคือ: {text[:600]}]\n"
+            "เช็กสถานะจริงก่อนทำต่อ (status/ล็อก/หน้าเว็บ) ห้ามลงซ้ำ · ติดตรงไหนเรียก advisor ได้")
+    text2, ok2, _ = _run_once(kind, user_text, claude_exe, wd, fallback, note)
+    return f"{text2}\n(รอบแรก {first} ไม่จบ ส่งต่อ {fallback} แล้ว)", ok2
+
+
+def _run_once(kind: str, user_text: str, claude_exe: str, wd: Path, model: str,
+              note: str = "") -> tuple[str, bool, bool]:
+    """คืน (ข้อความ, สำเร็จไหม, ควรส่งต่อโมเดลถัดไปไหม) · หมดเวลาไม่ส่งต่อ (กินเวลาอีกชั่วโมง)"""
+    tools = COMMON_TOOLS + JOB_TOOLS[kind] + (["advisor"] if note else [])
     cmd = [claude_exe, "-p", "--chrome", "--strict-mcp-config",
            "--output-format", "json",
            "--permission-mode", "dontAsk",
-           "--model", env("REMOTE_MODEL") or "haiku",
-           "--append-system-prompt", SYSTEM.format(runbook=RUNBOOK[kind]),
-           "--allowedTools", *COMMON_TOOLS, *JOB_TOOLS[kind],
+           "--model", model,
+           "--append-system-prompt", SYSTEM.format(runbook=RUNBOOK[kind]) + note,
+           "--allowedTools", *tools,
            "--disallowedTools", *DENY_TOOLS]
     # --allowedTools รับหลายค่าแล้วจะกินอาร์กิวเมนต์ถัดไป → ส่งข้อความผ่าน stdin เสมอ
     child_env = _child_env()
@@ -136,25 +154,29 @@ def run_job(kind: str, user_text: str, claude_exe: str) -> tuple[str, bool]:
         p = subprocess.run(cmd, input=user_text, capture_output=True, text=True, encoding="utf-8",
                            errors="replace", timeout=timeout, cwd=wd, env=child_env, creationflags=NO_WINDOW)
     except subprocess.TimeoutExpired:
-        return f"⏱️ งานเกิน {timeout // 60} นาที เลยหยุด (คิวโพสต์ค้างไว้ในไฟล์ สั่งใหม่ลงต่อได้)", False
+        return f"⏱️ งานเกิน {timeout // 60} นาที เลยหยุด (คิวโพสต์ค้างไว้ในไฟล์ สั่งใหม่ลงต่อได้)", False, False
     except OSError as e:
-        return f"❌ รัน claude ไม่ได้: {e}", False
+        return f"❌ รัน claude ไม่ได้: {e}", False, False
     mins = (time.time() - t0) / 60
     try:
         out = json.loads(p.stdout.strip().splitlines()[-1])
     except Exception:
         err = (p.stderr or p.stdout or "").strip()[-800:]
         log.warning("remote job %s exit=%s: %s", kind, p.returncode, err[-300:])
-        return f"❌ claude exit {p.returncode}\n{err}", False
+        # โควตาเต็ม/ล็อกอินหลุด ส่งต่อไปก็พังเหมือนกัน
+        retry = not any(w in err.lower() for w in ("limit", "authenticate", "login"))
+        return f"❌ claude exit {p.returncode}\n{err}", False, retry
     text = (out.get("result") or "").strip()
     ok = not out.get("is_error") and out.get("subtype") == "success"
     denied = sorted({d.get("tool_name", "?") for d in out.get("permission_denials") or []})
-    log.info("remote job %s → ok=%s %.1f นาที cost=%s denied=%s", kind, ok, mins, out.get("total_cost_usd"), denied)
+    log.info("remote job %s [%s] → ok=%s %.1f นาที cost=%s denied=%s", kind, model, ok, mins,
+             out.get("total_cost_usd"), denied)
     _save_log(kind, user_text, out)
-    tail = f"\n\n⏱️ {mins:.0f} นาที"
+    tail = f"\n\n⏱️ {mins:.0f} นาที · {model}"
     if denied:  # บอกให้รู้ว่าติดสิทธิ์ตัวไหน จะได้มาเพิ่มใน JOB_TOOLS ไม่ใช่เดาเอง
         tail += f" · ⚠️ ถูกปฏิเสธสิทธิ์: {', '.join(denied)}"
-    return (text or f"(ไม่มีข้อความ · {out.get('subtype')})") + tail, ok
+    retry = not ok and "limit" not in text.lower() and "authenticate" not in text.lower()
+    return (text or f"(ไม่มีข้อความ · {out.get('subtype')})") + tail, ok, retry
 
 
 def _save_log(kind: str, user_text: str, out: dict):
@@ -247,7 +269,10 @@ def start_remote(claude_exe: str) -> str:
         return "ℹ️ เปิดค้างไว้แล้ว เข้าจากแอป Claude ได้เลย (ชื่อ mirai-post)"
     # ไม่ใส่ --chrome: ครั้งแรกมันขึ้นหน้าให้กด Enter บนคอม ไม่มีใครกด (เทสต์ 3 ธ.ค.) → ใช้ /chrome ในเซสชันเอง
     # ตัดตัวแปร CLAUDE_* ทิ้งเหมือน run_job: ถ้าติด marker ของเซสชันแม่มา transcript จะไม่ถูกบันทึก
-    _remote_proc = subprocess.Popen([claude_exe, "--remote-control", "mirai-post"], cwd=wd, env=_child_env(),
+    # CLAUDE_CODE_ENABLE_CFC=1 = เปิด Claude in Chrome โดยไม่ขึ้นหน้าให้กด Enter (ยังไม่ยืนยันว่าเปิดจริง 3 ธ.ค.
+    # ถ้าในเซสชันไม่มีเครื่องมือ Chrome ให้พิมพ์ /chrome ในเซสชันนั้น)
+    _remote_proc = subprocess.Popen([claude_exe, "--remote-control", "mirai-post"], cwd=wd,
+                                    env=dict(_child_env(), CLAUDE_CODE_ENABLE_CFC="1"),
                                     creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
     time.sleep(8)
     if _remote_proc.poll() is not None:

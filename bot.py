@@ -408,6 +408,20 @@ class Bot:
             self.tg.send_text(chat_id, "⏳ มีงานสั่งคอมรันอยู่ รอให้จบก่อนนะคะ", reply_to=reply_to)
             return
 
+        if kind in ("post", "push", "thanks"):
+            # claude -p ใช้ Chrome ไม่ได้: Claude in Chrome ต้องมีคนอนุมัติรายเว็บ allow rule ข้ามไม่ได้
+            # (เทสต์ 3 ธ.ค. ทุกโหมดโดนปฏิเสธ) และห้ามทำตัวกดอนุมัติแทนพี่
+            # → เปิดเซสชัน Remote Control ให้พี่พิมพ์คำสั่งเองในนั้น (คำพี่ตรงๆ + อนุมัติ Chrome จากมือถือได้)
+            remote_tasks.unlock()
+            word = text if text in remote_tasks.TRIGGERS else {"post": "โพสเลย", "push": "ดันโพส"}.get(kind, "ขอบคุณเครดิต")
+
+            def open_remote():  # เปิดเซสชันรอ ~8 วิ แยกเธรดไม่ให้บังการรับข้อความ
+                msg = remote_tasks.start_remote(find_claude())
+                self.tg.send_text(chat_id, msg + f"\n\n👉 พิมพ์ \"{word}\" ในเซสชัน mirai-post ค่ะ (งาน FB ต้องเป็นคำพี่ในแชทที่โพสต์ "
+                                                 "และ Chrome ต้องให้พี่กดอนุมัติเอง บอทสั่งแทนไม่ได้)", reply_to=reply_to)
+            self.side(chat_id, open_remote)
+            return
+
         def job():
             try:
                 self.tg.send_text(chat_id, f"🖥️ เริ่ม \"{text}\" บนคอมแล้วค่ะ จบแล้วจะส่งผลมา", reply_to=reply_to)
