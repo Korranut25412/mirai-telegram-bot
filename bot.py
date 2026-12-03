@@ -247,7 +247,7 @@ class Bot:
                 pass
             stop.wait(4.5)
 
-    def ask(self, chat_id: int, prompt: str, reply_to: int | None = None):
+    def ask(self, chat_id: int, prompt: str, reply_to: int | None = None, user_text: str = ""):
         def job():
             stop = threading.Event()
             threading.Thread(target=self.typing, args=(chat_id, stop), daemon=True).start()
@@ -260,8 +260,24 @@ class Bot:
                     log_vocab(text)
             finally:
                 stop.set()
-            self.tg.send_long(chat_id, text, self.max_parts, file_name="reply", reply_to=reply_to)
+            text, actions = remote_tasks.pick_action(text, user_text) if ok else (text, [])
+            if text.strip():
+                self.tg.send_long(chat_id, text, self.max_parts, file_name="reply", reply_to=reply_to)
+            for action in actions:
+                self.run_action(chat_id, action, user_text, reply_to)
         self.enqueue(chat_id, job)
+
+    def run_action(self, chat_id: int, action: str, user_text: str, reply_to: int | None):
+        """ทำคำสั่ง [[สั่งคอม:...]] ที่มิไรใส่มาในคำตอบ (ผ่านการเช็กคำของพี่ใน pick_action แล้ว)"""
+        log.info("แชทสั่งคอม: %s", action)
+        if action in remote_tasks.JOB_TOOLS:
+            self.remote_job(chat_id, action, user_text, reply_to or 0)
+        elif action == "shot":
+            self.side(chat_id, lambda: self.send_shot(chat_id))
+        elif action in ("booth", "booth-noclaim"):
+            self.side(chat_id, lambda: self.booth(chat_id, action == "booth-noclaim"))
+        elif action == "remote":
+            self.side(chat_id, lambda: self.tg.send_text(chat_id, remote_tasks.start_remote(find_claude())))
 
     def daily(self, chat_id: int):
         def job():
@@ -486,7 +502,7 @@ class Bot:
             if prompt and quoted:
                 prompt = f"[พี่กดตอบกลับข้อความนี้]\n{quoted[:4000]}\n[จบข้อความที่อ้าง]\n\n{prompt}"
             if prompt:
-                self.ask(chat_id, prompt, reply_to=msg["message_id"])
+                self.ask(chat_id, prompt, reply_to=msg["message_id"], user_text=text)
 
     def run(self):
         me = self.tg.call("getMe")

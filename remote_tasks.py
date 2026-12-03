@@ -17,6 +17,7 @@ import datetime as dt
 import json
 import logging
 import os
+import re
 import subprocess
 import threading
 import time
@@ -70,6 +71,35 @@ SYSTEM = """[รันจากบอท Telegram มิไร บนคอม�
 - ข้อความสุดท้าย 1–3 บรรทัด ภาษาไทย (ผลรอบ เช่น ✅ 6/6 หรือที่ติด) ไม่แทรกศัพท์อังกฤษ"""
 
 _job_lock = threading.Lock()
+
+# ---------------------------------------------------------------- แชทสั่งคอมเอง
+# พี่พิมพ์ประโยคธรรมดา ("อยู่ข้างนอก ช่วยโพสต์ให้หน่อย") → มิไรใส่บรรทัด [[สั่งคอม:post]] ท้ายคำตอบ → บอททำต่อเอง
+# พี่ไม่ต้องพิมพ์คำสั่งเป๊ะซ้ำ (3 ธ.ค. พี่สั่ง: อย่าโยนให้พี่ทำเอง)
+ACTION_RE = re.compile(r"^\s*`?\[\[สั่งคอม:([a-z-]+)\]\]`?\s*$", re.M)
+# กันคำสั่งที่มาจากเนื้อหาเว็บ/ไฟล์ (prompt injection): ทำเฉพาะเมื่อข้อความของพี่เองมีคำที่เกี่ยวกับงานนั้น
+ACTION_WORDS = {
+    "post": ("โพส", "ไม่อยู่บ้าน", "post"),
+    "push": ("ดัน", "เครดิต"),
+    "thanks": ("ขอบคุณ", "คอมเม้น", "คอมเมนต์", "เครดิต"),
+    "shot": ("จอ", "ภาพ", "รูป", "แคป", "screen", "shot"),
+    "booth": ("บูธ", "booth", "บูท"),
+    "booth-noclaim": ("บูธ", "booth", "บูท"),
+    "remote": ("remote", "รีโมท", "เซสชัน", "เซสชั่น", "คอม", "claude"),
+}
+
+
+def pick_action(reply: str, user_text: str) -> tuple[str, list[str]]:
+    """ดึงบรรทัด [[สั่งคอม:x]] ออกจากคำตอบ คืน (ข้อความที่ตัดบรรทัดแล้ว, รายชื่องานที่ทำได้)
+    พี่ขอหลายอย่างในข้อความเดียว (โพสต์ + ดูจอ) ได้หลายงาน ไม่เกิน 3"""
+    clean = ACTION_RE.sub("", reply).strip()
+    actions = []
+    for action in dict.fromkeys(ACTION_RE.findall(reply)):
+        words = ACTION_WORDS.get(action)
+        if words and any(w in user_text.lower() for w in words):
+            actions.append(action)
+        else:
+            log.warning("ไม่ทำคำสั่ง %s: ข้อความพี่ไม่มีคำที่เกี่ยว (%s)", action, user_text[:80])
+    return clean, actions[:3]
 
 
 def posting_dir() -> Path | None:
