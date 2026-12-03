@@ -22,6 +22,7 @@ from pathlib import Path
 from common import (BASE_DIR, Telegram, TelegramError, allowed_chat_ids, env, load_env,
                     save_report, setup_console)
 import mail_digest
+import remote_tasks
 import tax_reminder
 import watchdog
 
@@ -39,6 +40,12 @@ HELP = """👓 มิไร · คำสั่ง
 /status - สถานะบอท
 /tax - ตัวเลขยื่นภาษีรอบที่ใกล้สุด (/tax ยื่นแล้ว = หยุดเตือนรอบนี้)
 /id - ดู chat id
+
+🖥️ สั่งคอม (คอมต้องเปิดอยู่)
+โพสเลย · ดันโพส · ขอบคุณเครดิต · ไม่อยู่บ้าน = พิมพ์คำเดียวเป๊ะๆ บอทเปิด Claude ทำตาม runbook แล้วส่งผลกลับ
+/shot - ภาพหน้าจอ
+/booth - พาตัวละครไปบูธ + กด E (/booth noclaim = เดินไปอย่างเดียว)
+/remote - เปิด Claude Code แบบ Remote Control ให้สั่งจากแอป Claude
 ส่งไฟล์/รูปมาได้ (ใส่คำสั่งใน caption)"""
 
 log = logging.getLogger("bot")
@@ -375,6 +382,42 @@ class Bot:
             log.exception("คำสั่งพัง")
             self.tg.send_text(chat_id, f"❌ พัง: {type(e).__name__}: {str(e)[:300]}")
 
+    # ----- สั่งคอม (remote_tasks.py)
+    def side(self, chat_id: int, job):
+        """งานสั่งคอมแยกเธรด ไม่เข้าคิวแชท (รอบโพสต์นานเป็นชั่วโมง ห้ามบังแชทปกติ)"""
+        threading.Thread(target=self._safe, args=(chat_id, job), daemon=True).start()
+
+    def remote_job(self, chat_id: int, kind: str, text: str, reply_to: int):
+        if not remote_tasks.try_lock():
+            self.tg.send_text(chat_id, "⏳ มีงานสั่งคอมรันอยู่ รอให้จบก่อนนะคะ", reply_to=reply_to)
+            return
+
+        def job():
+            try:
+                self.tg.send_text(chat_id, f"🖥️ เริ่ม \"{text}\" บนคอมแล้วค่ะ จบแล้วจะส่งผลมา", reply_to=reply_to)
+                result, ok = remote_tasks.run_job(kind, text, find_claude())
+                self.tg.send_long(chat_id, ("" if ok else "⚠️ ") + result, self.max_parts,
+                                  file_name=f"remote-{kind}", reply_to=reply_to)
+            finally:
+                remote_tasks.unlock()
+        self.side(chat_id, job)
+
+    def send_shot(self, chat_id: int, rect=None, caption: str | None = None):
+        path = remote_tasks.screenshot(rect)
+        cap = caption or f"🖥️ {dt.datetime.now():%H:%M:%S} (จอดำ = คอมล็อกจออยู่)"
+        try:  # sendPhoto ย่อภาพให้ดูง่ายบนมือถือ เกินขนาดค่อยส่งเป็นไฟล์
+            self.tg.call_multipart("sendPhoto", {"chat_id": chat_id, "caption": cap}, "photo", path)
+        except TelegramError:
+            self.tg.send_document(chat_id, path, caption=cap)
+
+    def booth(self, chat_id: int, noclaim: bool):
+        self.tg.send_text(chat_id, "🎮 กำลังพาไปบูธ (~10 วิ)")
+        status = remote_tasks.run_booth(noclaim)
+        if status.startswith("❌"):
+            self.tg.send_text(chat_id, status)
+            return
+        self.send_shot(chat_id, remote_tasks.ROBLOX_RECT, status)
+
     # ----- รับข้อความ
     def handle(self, msg: dict):
         chat_id = msg["chat"]["id"]
@@ -419,8 +462,20 @@ class Bot:
                 self.tg.send_document(chat_id, p)
             else:
                 self.tg.send_text(chat_id, "ไม่เจอไฟล์ ใช้ /files ดูชื่อก่อน")
+        elif cmd == "/shot":
+            self.side(chat_id, lambda: self.send_shot(chat_id))
+        elif cmd == "/booth":
+            if arg not in ("", "noclaim"):  # รับแค่สองแบบ ไม่ส่งข้อความพี่ต่อเข้าคำสั่ง
+                self.tg.send_text(chat_id, "ใช้ /booth หรือ /booth noclaim เท่านั้น")
+            else:
+                self.side(chat_id, lambda: self.booth(chat_id, arg == "noclaim"))
+        elif cmd == "/remote":
+            self.side(chat_id, lambda: self.tg.send_text(chat_id, remote_tasks.start_remote(find_claude())))
         elif cmd:
             self.tg.send_text(chat_id, "ไม่รู้จักคำสั่งนี้\n\n" + HELP)
+        elif text in remote_tasks.TRIGGERS and not (msg.get("document") or msg.get("photo")):
+            # ต้องตรงทั้งข้อความ: "โพสเลยไหมดี" ยังเป็นแชทปกติ
+            self.remote_job(chat_id, remote_tasks.TRIGGERS[text], text, msg["message_id"])
         else:
             prompt = text
             att = msg.get("document") or (msg.get("photo") or [None])[-1]
@@ -440,7 +495,9 @@ class Bot:
             self.tg.call("setMyCommands", commands=[
                 {"command": c, "description": d} for c, d in
                 [("new", "เริ่มบทสนทนาใหม่"), ("daily", "สรุปข่าวเช้าเดี๋ยวนี้"), ("vocab", "ศัพท์ล่าสุด"), ("files", "รายงานที่เก็บไว้"),
-                 ("get", "ส่งรายงานเป็นไฟล์"), ("status", "สถานะบอท"), ("tax", "ตัวเลขยื่นภาษี"), ("help", "วิธีใช้")]])
+                 ("get", "ส่งรายงานเป็นไฟล์"), ("status", "สถานะบอท"), ("tax", "ตัวเลขยื่นภาษี"),
+                 ("shot", "ภาพหน้าจอคอม"), ("booth", "พาไปบูธ Roblox"), ("remote", "เปิด Remote Control"),
+                 ("help", "วิธีใช้")]])
         except TelegramError:
             pass
         try:
@@ -497,4 +554,15 @@ if __name__ == "__main__":
         text, sid, ok = run_claude(q)
         print(f"\n--- ok={ok} session={sid} len={len(text)} ---\n{text}")
         sys.exit(0 if ok else 1)
+    if len(sys.argv) > 1 and sys.argv[1] == "--selftest-job":
+        # ทดสอบท่อสั่งคอมโดยไม่โพสต์: เปิด Chrome + autopost status (ไม่ต่อ getUpdates จึงไม่ 409)
+        res, ok = remote_tasks.run_job("check", "เช็กสถานะ", find_claude())
+        print(f"ok={ok}\n{res}")
+        sys.exit(0 if ok else 1)
+    if len(sys.argv) > 1 and sys.argv[1] == "--selftest-shot":
+        # จับจอแล้วส่งเข้า Telegram จริง (sendPhoto ไม่ชนกับบอทที่รันอยู่)
+        b = Bot()
+        b.send_shot(b.allowed[0], caption="🧪 ทดสอบ /shot")
+        print("ส่งภาพแล้ว")
+        sys.exit(0)
     Bot().run()
